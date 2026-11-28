@@ -68,10 +68,8 @@ def _json_tool(fn):
             return json.dumps({"error": str(e)})
         except Exception as e:  # neo4j/network problems
             return json.dumps({"error": f"{type(e).__name__}: {e}"})
-        text = json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
-        if len(text) > MAX_TOOL_CHARS:
-            text = text[:MAX_TOOL_CHARS] + '..."(truncated; ask for fewer results)"'
-        return text
+        result = gq.fit(result, MAX_TOOL_CHARS)
+        return json.dumps(result, ensure_ascii=False, separators=(",", ":"), default=str)
 
     return wrapper
 
@@ -151,6 +149,20 @@ def find_by_area(west: float, south: float, east: float, north: float,
 
 @tool
 @_json_tool
+def find_overlapping(identifier: str | None = None, person: str | None = None,
+                     resource_type: ResourceType | None = "data release",
+                     max_extent_deg2: float = 100.0, limit: int = 10) -> str:
+    """Find resources from the same geographic area as one resource
+    (identifier = ScienceBase id or DOI) or as everything a person created
+    (person = name), in ONE call. Give exactly one of identifier or person.
+    Use this instead of chaining find_by_person, get_resource and
+    find_by_area. National-scale extents (> max_extent_deg2 square degrees)
+    are ignored because they overlap everything."""
+    return gq.find_overlapping(identifier, person, resource_type, max_extent_deg2, limit)
+
+
+@tool
+@_json_tool
 def get_hierarchy(identifier: str, limit: int = 15) -> str:
     """Show where a resource sits in the catalog tree: its ancestors (parent
     projects/collections up to the root) and its direct children."""
@@ -180,7 +192,8 @@ def catalog_overview(
 
 TOOLS = [
     search_catalog, get_resource, find_by_person, find_collaborators,
-    find_by_keyword, find_by_area, get_hierarchy, list_files, catalog_overview,
+    find_by_keyword, find_by_area, find_overlapping, get_hierarchy, list_files,
+    catalog_overview,
 ]
 
 

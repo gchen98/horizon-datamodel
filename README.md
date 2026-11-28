@@ -51,3 +51,7 @@ __Data Models__:
 ## Requirements
 
 The [requirements.txt](/requirements.txt) file lists required python packages for running the data catalog.
+
+## Knowledge graph and local LLM (experimental)
+
+[Querying the catalog with a local LLM](./docs/knowledge-graph-llm.md) describes how to parse harvested ScienceBase items into horizon models, load them into a Neo4j knowledge graph, and query it from a local LLM. It covers the llama.cpp web UI through a FastMCP server, a LangChain agent, and Claude Code. Extra packages are listed in [requirements-graph.txt](./requirements-graph.txt).

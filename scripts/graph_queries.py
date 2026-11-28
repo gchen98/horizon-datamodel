@@ -71,6 +71,35 @@ def _run(query: str, **params) -> list[dict]:
     return [_clean(r.data()) for r in records]
 
 
+def fit(result: Any, max_chars: int) -> Any:
+    """Shrink a result until its JSON is at most ``max_chars``.
+
+    Drops items from the end of the longest list (top-level, or a list value
+    of a top-level dict) and records how many were omitted, so a small-context
+    model sees a complete, valid result plus a hint to narrow the query.
+    """
+    import json
+
+    def size(x):
+        return len(json.dumps(x, separators=(",", ":"), default=str))
+
+    if size(result) <= max_chars:
+        return result
+    wrapped = isinstance(result, list)
+    data = {"results": list(result)} if wrapped else dict(result)
+    lists = [k for k, v in data.items() if isinstance(v, list)]
+    omitted = 0
+    while size(data) > max_chars and lists:
+        key = max(lists, key=lambda k: size(data[k]))
+        if not data[key]:
+            break
+        data[key] = data[key][:-1]
+        omitted += 1
+    if omitted:
+        data["omitted"] = f"{omitted} more items not shown to save context; use a smaller limit or narrower query"
+    return data
+
+
 def _limit(n: int | None, default: int = 10) -> int:
     return max(1, min(int(n or default), MAX_LIMIT))
 
@@ -220,6 +249,79 @@ def get_resource(identifier: str) -> dict:
     return _clean(card)
 
 
+def _best_agents(name: str) -> list[dict]:
+    return _run(
+        """
+        MATCH (a:Agent)
+        SEARCH a IN (FULLTEXT INDEX agent_text FOR $q LIMIT 5) SCORE AS score
+        RETURN a.key AS key, a.name AS name, a.orcid AS orcid, score
+        ORDER BY score DESC
+        """,
+        q=_lucene(name, fuzzy=True),
+    )
+
+
+def find_overlapping(identifier: str | None = None, person: str | None = None,
+                     resource_type: str | None = "data release",
+                     max_extent_deg2: float = 100.0, limit: int = 15) -> dict:
+    """Resources whose bounding box overlaps the extent of one resource, or of
+    every resource a person created.
+
+    National-scale extents overlap everything, so source and candidate boxes
+    larger than ``max_extent_deg2`` square degrees are ignored (Arizona is
+    about 36; the conterminous US about 1,450).
+    """
+    if bool(identifier) == bool(person):
+        raise ValueError("give exactly one of identifier or person")
+    label = _type_label(resource_type)
+    if identifier:
+        source_ids = [_resolve_id(identifier)]
+        who = None
+    else:
+        agents = _best_agents(person)
+        if not agents:
+            raise LookupError(f"no person matching {person!r}")
+        who = agents[0]["name"]
+        source_ids = [r["id"] for r in _run(
+            "MATCH (:Agent {key: $key})<-[:CREATED_BY]-(r:Resource) RETURN r.usgsIdentifier AS id",
+            key=agents[0]["key"],
+        )]
+    rows = _run(
+        f"""
+        MATCH (s:Resource) WHERE s.usgsIdentifier IN $ids
+        WITH collect(s) AS all_sources
+        WITH all_sources,
+             [s IN all_sources WHERE s.west IS NOT NULL
+                AND (s.east - s.west) * (s.north - s.south) <= $max_area] AS sources
+        MATCH (r:Resource)
+        WHERE r.west IS NOT NULL AND NOT r IN all_sources
+          AND ($label IS NULL OR $label IN labels(r))
+          AND (r.east - r.west) * (r.north - r.south) <= $max_area
+        WITH r, size(all_sources) AS total, size(sources) AS used,
+             [s IN sources WHERE r.west <= s.east AND r.east >= s.west
+                AND r.south <= s.north AND r.north >= s.south] AS hits
+        WHERE size(hits) > 0
+        RETURN {RESOURCE_SUMMARY} AS resource,
+               size(hits) AS overlapsSources,
+               hits[0].title AS exampleSource,
+               total, used
+        ORDER BY overlapsSources DESC, (r.east - r.west) * (r.north - r.south) ASC
+        LIMIT $limit
+        """,
+        ids=source_ids, label=label, max_area=max_extent_deg2, limit=_limit(limit, 15),
+    )
+    summary = {
+        "person": who,
+        "sourceResources": len(source_ids),
+        "sourcesWithUsableExtent": rows[0]["used"] if rows else None,
+        "note": f"extents larger than {max_extent_deg2:g} square degrees ignored",
+    }
+    for r in rows:
+        r.pop("total", None)
+        r.pop("used", None)
+    return {**{k: v for k, v in summary.items() if v is not None}, "overlapping": rows}
+
+
 def find_by_person(name: str, role: str | None = None, limit: int = 15) -> dict:
     """Resources a person or organization created, contributed to, or is contact for."""
     rels = {
@@ -230,15 +332,7 @@ def find_by_person(name: str, role: str | None = None, limit: int = 15) -> dict:
     }.get(role.lower() if role else None)
     if rels is None:
         raise ValueError("role must be one of creator, contributor, contact, publisher")
-    agents = _run(
-        """
-        MATCH (a:Agent)
-        SEARCH a IN (FULLTEXT INDEX agent_text FOR $q LIMIT 5) SCORE AS score
-        RETURN a.key AS key, a.name AS name, a.orcid AS orcid, score
-        ORDER BY score DESC
-        """,
-        q=_lucene(name, fuzzy=True),
-    )
+    agents = _best_agents(name)
     if not agents:
         return {"matches": [], "resources": []}
     best = agents[0]
