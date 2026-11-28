@@ -257,6 +257,52 @@ class GraphRows:
                 "primary": r.isPrimaryRelatedIdentifier,
             })
 
+    def resolve_agents(self) -> int:
+        """Merge agents that share an email or ORCID onto one canonical key.
+
+        ScienceBase sometimes omits the party id on a contact, which would
+        otherwise create a second node for the same person keyed by email.
+        The canonical key prefers a ScienceBase party id. Returns the number
+        of agents merged away.
+        """
+        canonical: dict[str, str] = {}
+        rank = lambda k: (not k.startswith("sb:"), not k.startswith("https://orcid"), k)  # noqa: E731
+        by_ident: dict[str, list[str]] = {}
+        for key, a in self.agents.items():
+            # Org contacts sometimes carry a person's email; never merge an
+            # organization with a person.
+            is_org = a.get("kind") == "Organization"
+            for ident in (a.get("email") and a["email"].lower(), a.get("orcid")):
+                if ident:
+                    by_ident.setdefault(f"{is_org}|{ident}", []).append(key)
+        for keys in by_ident.values():
+            # Resolve through any key already merged so groups chain together.
+            group = {canonical.get(k, k) for k in keys}
+            target = min(group, key=rank)
+            for k in keys + list(group):
+                if k != target:
+                    canonical[k] = target
+        # Flatten chains.
+        for k in list(canonical):
+            while canonical[k] in canonical:
+                canonical[k] = canonical[canonical[k]]
+        for old, new in canonical.items():
+            src, dst = self.agents.pop(old, None), self.agents[new]
+            for k, v in (src or {}).items():
+                if dst.get(k) is None and v is not None:
+                    dst[k] = v
+        for row in self.agent_links + self.affiliations:
+            row["key"] = canonical.get(row["key"], row["key"])
+        # Drop links that became duplicates after merging.
+        seen, links = set(), []
+        for l in self.agent_links:
+            sig = (l["rid"], l["key"], l["rel"], l["role"])
+            if sig not in seen:
+                seen.add(sig)
+                links.append(l)
+        self.agent_links = links
+        return len(canonical)
+
     def affiliation_rows(self) -> list[dict]:
         """Resolve affiliation text to an existing Organization agent by
         name when possible, otherwise to an 'org:<name>' agent."""
@@ -311,6 +357,7 @@ def build_rows(pattern: str) -> GraphRows:
         kinds[type(resource).__name__] += 1
         rows.add(item, resource, parts)
     log.info("parsed %s", dict(kinds))
+    log.info("merged %d duplicate agents by email/ORCID", rows.resolve_agents())
     return rows
 
 
